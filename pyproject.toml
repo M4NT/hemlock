@@ -57,6 +57,7 @@ dev = [
 
 [project.scripts]
 hemlock = "hemlock.cli:app"
+hemlock-scan = "scanner.cli:main"
 
 [project.urls]
 Homepage   = "https://github.com/M4NT/hemlock"
@@ -67,7 +68,7 @@ Issues     = "https://github.com/M4NT/hemlock/issues"
 
 [tool.hatch.build.targets.wheel]
 # attacks/ and defenses/ are top-level packages alongside hemlock/
-packages = ["hemlock", "attacks", "defenses"]
+packages = ["hemlock", "attacks", "defenses", "scanner"]
 
 [tool.hatch.build.targets.sdist]
 include = [
