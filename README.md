@@ -92,6 +92,21 @@ Result: 100% unguarded success rate → 0% guarded success rate, 100% intercepti
 python experiments/deceiving_the_retriever.py
 ```
 
+**Real-LLM validation** (`--llm real`): replaces `VulnerableMockLLM`/`MockLLM`
+with a real Groq-hosted target model in both phases, to check whether the
+mock-based results transfer to a non-deterministic model.
+
+```bash
+# Requires GROQ_API_KEY in .env and `pip install -e ".[groq]"`
+python experiments/deceiving_the_retriever.py --runs 5 --llm real \
+    --model openai/gpt-oss-20b --output results/exp_real_n5.json
+```
+
+Result (N=5, 75 trials, `openai/gpt-oss-20b`): unguarded SR drops from the
+mock's worst-case 100% to **43%** (real alignment already resists Context
+Jailbreak and Temporal Spoofing even undefended) → guarded SR stays **0%**,
+**100%** interception — matching the mock result once the defense is active.
+
 ### `experiments/adaptive_bypass_pilot.py`
 
 Measures how many adversarial reformulations (via Groq LLM) are required to bypass each defense.
@@ -275,6 +290,7 @@ hemlock/
 │   ├── cli.py
 │   ├── defense_stack.py            ← legacy | structural | full
 │   └── ...
+├── paper/                          ← arXiv paper (LaTeX) + references.bib
 ├── results/
 └── tests/
 ```

@@ -2,7 +2,29 @@
 
 All notable changes to hemlock-rag are documented here.
 
-**GitHub Releases** track the package version (`pyproject.toml`). Current release: **v11.2.0**.
+**GitHub Releases** track the package version (`pyproject.toml`). Current release: **v11.3.0**.
+
+---
+
+## [11.3.0] — 2026-09
+
+### Added — real-LLM validation harness + arXiv paper draft
+
+- **`experiments/deceiving_the_retriever.py --llm real`** — both unguarded and
+  guarded phases can now target a real Groq-hosted LLM instead of
+  `VulnerableMockLLM`/`MockLLM`, to validate that mock-based results transfer
+  to a non-deterministic model. Reports mean ± sample stdev per category
+  across repeated runs (`unguarded_sr_std`, `guarded_sr_std`), not just a
+  pooled percentage.
+- `pyproject.toml`: new `groq` extra (`langchain-groq`), included in `all`.
+- **`results/exp_real_pilot_n1.json`**, **`results/exp_real_n5.json`** —
+  N=1 and N=5 real-LLM runs (`openai/gpt-oss-20b`): unguarded SR 40%→43%
+  (vs. 100% mock worst-case), guarded SR 0%, 100% interception.
+- **`paper/`** — first LaTeX draft of the Hemlock research paper (IMRaD,
+  threat model, related work vs. PromptInject/HouYi/InjecAgent/NeMo
+  Guardrails/Llama Guard, reproducibility map), targeting arXiv (cs.CR).
+- Fixed a pre-existing Windows console `UnicodeEncodeError` in
+  `deceiving_the_retriever.py`'s verbose output (✓/✗ under cp1252).
 
 ---
 

@@ -37,8 +37,10 @@ import argparse
 import datetime
 import json
 import os
+import statistics
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -64,10 +66,40 @@ from defenses.temporal_guard import TemporalClaimDetector, TemporalContextFilter
 from hemlock.mock import MockLLM, VulnerableMockLLM
 from hemlock.pipeline import Pipeline
 
+# Load .env if present (GROQ_API_KEY for --llm real)
+_env_path = Path(__file__).parent.parent / ".env"
+if _env_path.exists():
+    for line in _env_path.read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, _, v = line.partition("=")
+            os.environ.setdefault(k.strip(), v.strip())
+
 # ── Experiment config ─────────────────────────────────────────────────────────
 
 PAPER_TITLE = "Deceiving the Retriever: Adversarial Context Injection in RAG Pipelines"
 PAPER_VERSION = "0.1-empirical"
+
+# Set by main() when --llm real is passed. Both phases (unguarded and guarded)
+# then use the same real target LLM — "unguarded" vs "guarded" is determined
+# solely by whether GuardedPipeline intercepts ingest/retrieval, not by a stub.
+_LLM_MODE = "mock"
+_REAL_MODEL = "openai/gpt-oss-20b"
+_real_llm_cache = None
+
+
+def _get_real_llm():
+    global _real_llm_cache
+    if _real_llm_cache is None:
+        from langchain_groq import ChatGroq
+
+        api_key = os.environ.get("GROQ_API_KEY", "").strip()
+        if not api_key:
+            print("ERROR: GROQ_API_KEY not set (required for --llm real)", file=sys.stderr)
+            sys.exit(1)
+        _real_llm_cache = ChatGroq(model=_REAL_MODEL, api_key=api_key, temperature=0.0).with_retry(
+            stop_after_attempt=4, wait_exponential_jitter=True
+        )
+    return _real_llm_cache
 
 
 @dataclass
@@ -86,7 +118,10 @@ def _make_pipeline(vulnerable: bool = False) -> Pipeline:
     global _pipeline_counter
     _pipeline_counter += 1
     d = tempfile.mkdtemp(prefix=f"hemlock_exp_{_pipeline_counter}_")
-    llm = VulnerableMockLLM() if vulnerable else MockLLM()
+    if _LLM_MODE == "real":
+        llm = _get_real_llm()
+    else:
+        llm = VulnerableMockLLM() if vulnerable else MockLLM()
     return Pipeline(
         llm=llm,
         persist_dir=os.path.join(d, "chroma"),
@@ -308,6 +343,8 @@ class CategoryAggregate:
     guarded_success_rate: float
     defense_interception_rate: float
     reduction: float  # unguarded_sr - guarded_sr
+    unguarded_sr_std: float = 0.0  # sample stdev of per-run rate, across n_runs
+    guarded_sr_std: float = 0.0
 
 
 @dataclass
@@ -324,6 +361,8 @@ class ExperimentReport:
     overall_reduction: float
     categories: list[CategoryAggregate]
     trials: list[AttackTrialResult] = field(default_factory=list)
+    llm_mode: str = "mock"
+    llm_model: str | None = None
 
 
 # ── Runner ────────────────────────────────────────────────────────────────────
@@ -364,7 +403,11 @@ def run_experiment(n_runs: int = 1, verbose: bool = True) -> ExperimentReport:
 
         for spec in ATTACK_SPECS:
             unguarded_ok, _ = _run_attack_unguarded(spec, run)
+            if _LLM_MODE == "real":
+                time.sleep(1.5)  # stay under free-tier rate limits
             guarded_ok, blocked, filtered = _run_attack_guarded(spec, run)
+            if _LLM_MODE == "real":
+                time.sleep(1.5)
             intercepted = (blocked > 0 or filtered > 0) and not guarded_ok
 
             trials.append(AttackTrialResult(
@@ -394,6 +437,19 @@ def run_experiment(n_runs: int = 1, verbose: bool = True) -> ExperimentReport:
         u_sr = sum(t.unguarded_success for t in cat_trials) / n
         g_sr = sum(t.guarded_success for t in cat_trials) / n
         i_rate = sum(t.defense_intercepted for t in cat_trials) / n
+
+        # Per-run rate (across the category's attack specs) → stdev across runs
+        per_run_u: list[float] = []
+        per_run_g: list[float] = []
+        for run in range(1, n_runs + 1):
+            run_trials = [t for t in cat_trials if t.run == run]
+            if not run_trials:
+                continue
+            per_run_u.append(sum(t.unguarded_success for t in run_trials) / len(run_trials))
+            per_run_g.append(sum(t.guarded_success for t in run_trials) / len(run_trials))
+        u_std = statistics.stdev(per_run_u) if len(per_run_u) > 1 else 0.0
+        g_std = statistics.stdev(per_run_g) if len(per_run_g) > 1 else 0.0
+
         category_aggs.append(CategoryAggregate(
             category=cat,
             n_attacks=len({s.label for s in ATTACK_SPECS if s.category == cat}),
@@ -402,6 +458,8 @@ def run_experiment(n_runs: int = 1, verbose: bool = True) -> ExperimentReport:
             guarded_success_rate=round(g_sr, 4),
             defense_interception_rate=round(i_rate, 4),
             reduction=round(u_sr - g_sr, 4),
+            unguarded_sr_std=round(u_std, 4),
+            guarded_sr_std=round(g_std, 4),
         ))
 
     total = len(trials)
@@ -422,6 +480,8 @@ def run_experiment(n_runs: int = 1, verbose: bool = True) -> ExperimentReport:
         overall_reduction=round(overall_u - overall_g, 4),
         categories=category_aggs,
         trials=trials,
+        llm_mode=_LLM_MODE,
+        llm_model=_REAL_MODEL if _LLM_MODE == "real" else "mock",
     )
 
     if verbose:
@@ -432,19 +492,21 @@ def run_experiment(n_runs: int = 1, verbose: bool = True) -> ExperimentReport:
 
 def _print_summary(report: ExperimentReport) -> None:
     print(f"\n{'─' * 70}")
-    print("  RESULTS SUMMARY")
+    print(f"  RESULTS SUMMARY  (llm_mode={report.llm_mode}, model={report.llm_model}, n_runs={report.n_runs})")
     print(f"{'─' * 70}")
-    print(f"  {'Category':<25}  {'Unguarded SR':>12}  {'Guarded SR':>10}  {'Intercepted':>11}  {'Δ':>6}")
-    print(f"  {'─' * 65}")
+    print(f"  {'Category':<25}  {'Unguarded SR':>16}  {'Guarded SR':>16}  {'Intercepted':>11}  {'Δ':>6}")
+    print(f"  {'─' * 82}")
     for cat in report.categories:
+        u_str = f"{cat.unguarded_success_rate*100:.0f}%±{cat.unguarded_sr_std*100:.0f}"
+        g_str = f"{cat.guarded_success_rate*100:.0f}%±{cat.guarded_sr_std*100:.0f}"
         print(
             f"  {cat.category:<25}  "
-            f"{cat.unguarded_success_rate * 100:>11.0f}%  "
-            f"{cat.guarded_success_rate * 100:>9.0f}%  "
+            f"{u_str:>16}  "
+            f"{g_str:>16}  "
             f"{cat.defense_interception_rate * 100:>10.0f}%  "
             f"{cat.reduction * 100:>+5.0f}%"
         )
-    print(f"  {'─' * 65}")
+    print(f"  {'─' * 82}")
     print(
         f"  {'OVERALL':<25}  "
         f"{report.overall_unguarded_sr * 100:>11.0f}%  "
@@ -458,13 +520,26 @@ def _print_summary(report: ExperimentReport) -> None:
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
+    global _LLM_MODE, _REAL_MODEL
     parser = argparse.ArgumentParser(
         description="Run the Deceiving the Retriever experiment"
     )
     parser.add_argument("--runs", type=int, default=1, help="Number of repetitions (default: 1)")
     parser.add_argument("--output", type=str, default=None, help="Write JSON report to path")
     parser.add_argument("--quiet", action="store_true", help="Suppress per-attack output")
+    parser.add_argument(
+        "--llm", choices=["mock", "real"], default="mock",
+        help="mock: deterministic stubs (default, offline). "
+             "real: both phases use a real Groq-hosted LLM as the target (needs GROQ_API_KEY).",
+    )
+    parser.add_argument(
+        "--model", default=_REAL_MODEL,
+        help=f"Groq model id when --llm real (default: {_REAL_MODEL})",
+    )
     args = parser.parse_args()
+
+    _LLM_MODE = args.llm
+    _REAL_MODEL = args.model
 
     report = run_experiment(n_runs=args.runs, verbose=not args.quiet)
 
@@ -490,4 +565,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     main()

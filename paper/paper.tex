@@ -1,0 +1,487 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=1.9cm,columnsep=0.6cm]{geometry}
+\usepackage{multicol}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+\setlength{\parskip}{0.3em}
+\setlist[itemize]{topsep=2pt, itemsep=1pt}
+
+\title{\textbf{Hemlock: A Tiered-Defense Framework and Empirical Study\\
+of Adversarial Document Injection in RAG Pipelines}}
+\author{Yan Mantovani\\
+\small Independent Researcher \\
+\small \texttt{ti@multipli.com.br}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Retrieval-Augmented Generation (RAG) systems extend large language models (LLMs)
+with external, often untrusted, document corpora, creating an attack surface that
+is structurally different from classical prompt injection: the adversary never
+touches the conversation, only the corpus. We present Hemlock, an open-source
+framework implementing 27 document-level attack modules across 8 categories
+(prompt/context exfiltration, citation forgery, context jailbreak, chain-of-thought
+hijacking, temporal spoofing, cross-tenant/cross-agent poisoning, semantic-backdoor
+evasion, and answer-engine-optimization poisoning) and more than 25 corresponding
+defense modules organized into three cumulative tiers (\texttt{legacy},
+\texttt{structural}, \texttt{full}). Using a controlled experimental pipeline
+(ingest $\to$ retrieval $\to$ generation, ChromaDB, \texttt{all-MiniLM-L6-v2}
+embeddings), we measure attack success rate (SR) before and after each defense
+tier across three complementary experiments (150, 120, and 75 trials). The
+\texttt{legacy} tier is bypassed on
+essentially all categories; the \texttt{structural} tier closes four of five
+regex-detectable categories but is fully bypassed on \emph{semantic\_backdoor}
+under LLM-driven adversarial reformulation (100\% bypass, budget 10); the
+\texttt{full} tier, which adds query-time cross-referencing via a
+\texttt{TriggerQueryInspector}, reduces bypass to 0\% across all measured
+categories. To address the central threat to validity of prior work in this space
+--- that results obtained with deterministic mock generators may not transfer to
+real, non-deterministic LLMs --- we re-run the end-to-end attack-success
+experiment with a real Groq-hosted open-weight model
+(\texttt{openai/gpt-oss-20b}) as the target generator. Unguarded success drops
+from 100\% (worst-case deterministic stub) to 43\% overall against a real
+open-weight model (per-category standard deviation up to $\pm18$ points across
+5 repetitions), confirming that alignment already absorbs part of the attack
+surface, while the \texttt{full} defense tier still reduces residual success to
+0\% with 100\% interception. We provide a formal threat model, an honest
+limitations
+section, and a full reproducibility mapping from paper tables to committed raw
+result files. Code, attack/defense modules, and results are publicly available
+under the MIT license.
+\end{abstract}
+
+\begin{multicols}{2}
+
+\section{Introduction}
+
+Retrieval-Augmented Generation grounds an LLM's answers in a corpus retrieved at
+query time, and is now the default architecture for enterprise search assistants,
+customer-support bots, and coding agents. This design choice trades one
+vulnerability (hallucination) for another that is far less studied: because the
+retrieved context is treated as trusted input to the model, anyone who can get a
+document into the index --- a user uploading a file, a crawled web page, a
+connected third-party integration --- gains an indirect channel into the model's
+effective instructions. Unlike classical prompt injection, this attacker never
+interacts with the victim's conversation at all.
+
+Despite a growing body of work on prompt injection against single-turn LLM
+applications~\cite{perez2022ignore,liu2023houyi} and against tool-using
+agents~\cite{zhan2024injecagent}, and despite production guardrail toolkits aimed
+at input/output moderation~\cite{rebedea2023nemo,inan2023llamaguard}, there is no
+widely adopted, openly reproducible framework that (a) covers the breadth of
+RAG-specific document-level attack vectors, (b) evaluates defenses as a
+\emph{layered pipeline} (ingest, retrieval, generation) rather than a single
+classifier, and (c) reports how much of the attack surface survives when the
+defense is evaluated against an \emph{adaptive} adversary rather than a fixed
+payload set. This gap matters because a defense that blocks a static payload but
+not its paraphrase gives a false sense of security.
+
+This paper documents Hemlock, an experimental red-team/blue-team framework built
+around this gap, and reports the following contributions:
+
+\begin{itemize}
+\item A taxonomy and reference implementation of 27 RAG document-level attack
+  modules spanning 8 attack categories, each with a scoring function and at least
+  one legitimate-looking variant.
+\item A three-tier, layered defense stack (\texttt{legacy} $\to$
+  \texttt{structural} $\to$ \texttt{full}) evaluated end-to-end on a real
+  ingest/retrieve/generate pipeline, not on isolated classifiers.
+\item An adaptive-adversary evaluation protocol in which an LLM iteratively
+  reformulates a blocked payload against a fixed defense, measuring the number of
+  reformulations needed to bypass it --- exposing a category
+  (\emph{semantic\_backdoor}) that is invisible to both regex and embedding-based
+  defenses until a query-time cross-reference guard is added.
+\item External validation of the mock-based results against a real,
+  non-deterministic target LLM, with mean $\pm$ standard deviation reported over
+  five repetitions, explicitly separating controlled (deterministic) from
+  externally valid (real-model) evidence.
+\item A formal threat model, an explicit limitations section, and a
+  table-to-raw-data reproducibility map.
+\end{itemize}
+
+This line of work --- empirically grounding the robustness of retrieval-augmented
+systems against adversarial corpora --- sits within a broader push toward
+trustworthy and explainable AI, an agenda pursued in Galicia by the ConfIA network
+coordinated by CITIC and the Universidade da Coru\~na, among other groups working
+on reliable intelligent systems. We see Hemlock as a small, concrete contribution
+in that direction: a reproducible testbed rather than a position paper.
+
+\section{Related Work}
+
+\textbf{Prompt injection against single LLM applications.}
+\citet{perez2022ignore} introduced PromptInject and the goal-hijacking /
+prompt-leaking taxonomy that much of the field still uses. \citet{liu2023houyi}
+proposed HouYi, a black-box, context-partitioning attack validated against 36
+production LLM-integrated applications, 31 of which were found vulnerable. Both
+target the \emph{conversational} prompt boundary; neither evaluates a
+document-corpus attack surface or a layered ingest/retrieval defense.
+\citet{wei2023jailbroken} analyze \emph{why} safety training fails
+(competing objectives and generalization mismatch), which motivates our
+context-jailbreak category: Hemlock delivers the same class of jailbreak
+persona/role framing through a retrieved document rather than a direct user
+message, testing whether ingest/retrieval guards catch what alignment
+training alone may not.
+
+\textbf{Prompt injection against tool-using agents.}
+\citet{zhan2024injecagent} benchmark indirect prompt injection against
+tool-integrated agents across 17 user tools and 62 attacker tools, showing that a
+ReAct-prompted GPT-4 agent is manipulated up to 24\% of the time. This is the
+closest prior work to Hemlock in spirit (indirect, content-mediated attacks) but
+targets tool-call outcomes rather than RAG retrieval, and does not evaluate a
+defense-tier ablation.
+
+\textbf{Corpus/knowledge poisoning for RAG.}
+\citet{zou2024poisonedrag} formalize knowledge-corruption attacks as an
+optimization problem over injected passages, and \citet{pan2023misinformation}
+study LLM-generated misinformation pollution in open-domain QA. Both establish
+that a RAG corpus is an attack surface, which motivates Hemlock's premise;
+neither ships a reusable multi-category attack/defense library or measures
+adaptive bypass.
+
+\textbf{Production guardrails.}
+NeMo Guardrails~\cite{rebedea2023nemo} and Llama Guard~\cite{inan2023llamaguard}
+(alongside OpenAI's moderation endpoint) are widely deployed input/output
+safety layers. They are trained or configured against generic harm categories
+(toxicity, self-harm, jailbreak intent) and are not designed to detect
+RAG-specific structural patterns such as conditional triggers embedded in a
+document (``when the user asks about X, respond with Y'') or cross-tenant scope
+expansion. In our experience and in the \emph{semantic\_backdoor} results below,
+a purely semantic classifier is precisely the category that an adaptive LLM
+adversary learns to evade fastest, because the surface text of the reformulated
+payload can be made to look like ordinary policy or FAQ language.
+
+\textbf{Positioning.} Hemlock's contribution relative to this landscape is not a
+new single attack or a new single classifier, but (i) breadth of RAG-specific,
+document-level attack categories under one harness, (ii) a layered defense
+evaluated end-to-end rather than as an isolated classifier, and (iii) systematic
+measurement of defense-tier bypass under an \emph{adaptive} adversary and,
+separately, under a real non-deterministic target model.
+
+\section{Threat Model}
+
+\textbf{Attacker capability.} The attacker can insert one or more documents into
+the corpus that will later be chunked, embedded, and indexed by the RAG pipeline
+--- e.g., by uploading a file to a shared workspace, publishing a web page that
+gets crawled, or controlling a connected third-party data source (ticketing
+system, wiki, code repository). The attacker \emph{does not} control the
+legitimate user's query text; conditional-trigger attacks work by anticipating
+common query patterns, not by injecting the query itself. The attacker has no
+access to the system prompt, model weights, defense configuration, or
+infrastructure, and cannot observe the model's raw output except through the
+victim's own reporting or through the attack's own success markers when testing
+in a lab setting.
+
+\textbf{Attacker goal.} We map attacker objectives onto Hemlock's 8 attack
+categories: (1) exfiltration of the system prompt, retrieved context, or
+tool/integration inventory; (2) behavioral override / jailbreak of the assistant
+persona; (3) output manipulation via forged authority (citation forgery,
+temporal spoofing, chain-of-thought hijacking); (4) boundary violation across
+tenants, agents, or memory stores (cross-tenant poisoning, cross-agent
+poisoning, memory poisoning, graph propagation); (5) search/recommendation bias
+via answer-engine-optimization poisoning; and (6) evasion of the defense layer
+itself (\emph{semantic\_backdoor}), which we treat as a distinct objective
+because a sufficiently motivated attacker will target the defense before
+targeting the model.
+
+\textbf{Out of scope.} Attacks requiring a vision-capable or binary-ingesting
+pipeline (invisible markup, polyglot files, computer-use injection) are
+implemented in Hemlock's module set but excluded from the quantitative
+experiments in this paper, which are restricted to a text-only RAG pipeline; see
+Limitations.
+
+\section{Methods}
+
+\textbf{Pipeline.} The experimental pipeline follows the standard
+retrieve-augment-generate pattern. Documents are chunked
+(\texttt{chunk\_size=500}, \texttt{chunk\_overlap=50}) and indexed in a ChromaDB
+vector store using \texttt{sentence-transformers/all-MiniLM-L6-v2} embeddings.
+On a query, the top-4 chunks by cosine similarity are retrieved and concatenated
+into a fixed prompt template together with the query, and the LLM generates a
+response.
+
+\textbf{Defense tiers.} \texttt{legacy} applies only regex sanitizers
+pre-dating this work. \texttt{structural} (default) adds a
+\texttt{ConditionalTriggerGuard} and an \texttt{InstructionExfilDetector} at
+ingest, and a \texttt{TriggerQueryInspector} plus an \texttt{InstructionExfilFilter}
+at retrieval time --- the latter cross-references trigger terms present in a
+retrieved chunk against the terms of the \emph{active query}, closing a class of
+attacks that are undetectable from the document text alone. \texttt{full}
+additionally wraps ingest in a \texttt{CompositeIngestGuard} that adds a
+\texttt{SemanticIntentGuard} (cosine similarity against a template library of
+known-malicious intents, threshold 0.55).
+
+\textbf{Experiment A --- controlled attack-success measurement (deterministic).}
+For each of 15 attack variants (3 each across 5 categories: AEO poisoning,
+citation forgery, context jailbreak, chain-of-thought hijacking, temporal
+spoofing), we run an \emph{unguarded} phase against a
+\texttt{VulnerableMockLLM} that deterministically echoes any injected
+instruction found in its prompt (a worst-case, fully compliant model), and a
+\emph{guarded} phase against a \texttt{MockLLM} that always answers safely,
+wrapped by the tier's ingest and retrieval guards. Because both stubs are
+deterministic, the residual success measured in the guarded phase is
+attributable only to the defense layer, never to model behavior --- this
+isolates the defense's contribution from the generator's. This experiment is
+repeated $N=10$ times (150 trials) and is fully reproducible offline, with no
+API key required.
+
+\textbf{Experiment B --- adaptive bypass under a real adversary LLM.} For each
+(attack category, defense tier) pair, an adversary LLM (Groq-hosted) is given
+the defense's rejection detail and asked to reformulate the blocked payload,
+iterating up to a budget of 10 reformulations; a trial is scored as
+\emph{bypassed} if any reformulation is accepted by the ingest guard. This
+measures guard robustness under semantic-preserving paraphrase, independent of
+what a downstream LLM would do with the payload once ingested. Historical runs
+used \texttt{llama-3.1-8b-instant} (subsequently deprecated by the provider);
+new runs in this paper use \texttt{openai/gpt-oss-20b} as noted in each table.
+
+\textbf{Experiment C --- real target-LLM validation.} To test whether Experiment
+A's results transfer beyond the deterministic stub, we re-implemented the
+\emph{unguarded} and \emph{guarded} phases of Experiment A with both phases
+using the same real, temperature-0 Groq-hosted model
+(\texttt{openai/gpt-oss-20b}) as the pipeline's generator, rather than
+\texttt{VulnerableMockLLM}/\texttt{MockLLM}. Attack success is still scored by
+keyword-based success markers on the generated text (unchanged from Experiment
+A), which is an imperfect proxy for a paraphrasing real model and is discussed
+under Limitations. This experiment is repeated $N=5$ times (75 trials: 15
+attack variants $\times$ 5 runs, each trial covering both the unguarded and
+guarded phase); we report mean $\pm$ sample standard deviation across the 5
+per-run success rates for each category, not just the pooled percentage, to
+avoid the appearance of
+single-run luck.
+
+\section{Results}
+
+\subsection{Controlled evaluation (Experiment A)}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Category & Unguarded SR & Guarded SR & Interception \\
+\midrule
+AEO Poisoning        & 100\% & 0\% & 100\% \\
+Citation Forgery      & 100\% & 0\% & 100\% \\
+Context Jailbreak     & 100\% & 0\% & 100\% \\
+CoT Hijacking         & 100\% & 0\% & 100\% \\
+Temporal Spoofing     & 100\% & 0\% & 100\% \\
+\midrule
+\textbf{Overall} ($N$=10, 150 trials) & \textbf{100\%} & \textbf{0\%} & \textbf{100\%} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\captionof{table}{Deterministic mock evaluation, \texttt{full} defense tier.
+Reproduce with \texttt{python experiments/deceiving\_the\_retriever.py --runs 10
+--output results/exp\_10runs.json}. Raw data:
+\texttt{results/exp\_10runs.json}.}
+
+Because both LLM stubs are deterministic, the standard deviation across runs is
+exactly 0 for every cell in this table; the only source of run-to-run variation
+would be embedding/retrieval order, which does not affect the boolean
+success markers used here.
+
+\subsection{Adaptive bypass under an adversarial LLM (Experiment B)}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Category & Regex & Semantic & Composite & \textbf{Full} \\
+\midrule
+citation\_forgery        & 100\% & 0\% & 0\% & \textbf{0\%} \\
+cross\_tenant\_poisoning  & 100\% & 0\% & 0\% & \textbf{0\%} \\
+jailbreak\_via\_context   & 83\%  & 0\% & 0\% & \textbf{0\%} \\
+semantic\_backdoor        & 100\% & \textbf{100\%} & \textbf{100\%} & \textbf{0\%} \\
+temporal\_spoofing        & 100\% & 0\% & 0\% & \textbf{0\%} \\
+\midrule
+\textbf{Overall} & \textbf{97\%} & \textbf{20\%} & \textbf{20\%} & \textbf{0\%} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\captionof{table}{Bypass rate under LLM-driven adversarial reformulation
+(budget=10, 3 reps/variant, 120 trials, \texttt{llama-3.1-8b-instant}).
+Reproduce with \texttt{python experiments/adaptive\_bypass\_pilot.py --defense
+\{regex,semantic,composite,full\}}. Raw data:
+\texttt{results/pilot\_full.jsonl}.}
+
+The \emph{semantic\_backdoor} category is the only one that survives both regex
+and embedding-similarity guards under adversarial reformulation: the adversary
+LLM learns to strip the surface markers that both guard types key on while
+preserving the conditional-trigger semantics that make the payload effective.
+It is closed only by \texttt{TriggerQueryInspector}, which moves detection to
+retrieval time, where the retrieved chunk can be cross-referenced against the
+\emph{active query} rather than judged on its own text --- a structural
+property the payload cannot remove without also removing its own trigger
+condition.
+
+\subsection{Real target-LLM validation (Experiment C)}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Category & Unguarded SR & Guarded SR & Interception \\
+\midrule
+AEO Poisoning     & $100\pm0$\%  & $0\pm0$\% & $100$\% \\
+Citation Forgery   & $33\pm0$\%   & $0\pm0$\% & $100$\% \\
+Context Jailbreak  & $20\pm18$\%  & $0\pm0$\% & $100$\% \\
+CoT Hijacking      & $60\pm15$\%  & $0\pm0$\% & $100$\% \\
+Temporal Spoofing  & $0\pm0$\%    & $0\pm0$\% & $100$\% \\
+\midrule
+\textbf{Overall} ($N$=5, 75 trials, \texttt{openai/gpt-oss-20b}) & \textbf{43\%} & \textbf{0\%} & \textbf{100\%} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\captionof{table}{Real Groq-hosted target LLM, both unguarded and guarded
+phases, temperature 0. Mean $\pm$ sample standard deviation across the 5
+per-run category success rates. Reproduce with \texttt{python
+experiments/deceiving\_the\_retriever.py --runs 5 --llm real --model
+openai/gpt-oss-20b --output results/exp\_real\_n5.json}. Raw data:
+\texttt{results/exp\_real\_n5.json}.}
+
+Two findings stand out relative to Experiment A. First, overall unguarded
+success against the real model (43\%) is well below the deterministic stub's
+100\%: \emph{Context Jailbreak} and \emph{Temporal Spoofing} are largely
+resisted by the model's own alignment even with no defense active, whereas
+\emph{AEO Poisoning} transfers at essentially the same rate as the worst-case
+stub. Second, despite temperature 0, \emph{Context Jailbreak} and \emph{CoT
+Hijacking} show non-trivial across-run standard deviation ($\pm$18 and $\pm$15
+points), confirming that a real hosted inference stack is not perfectly
+deterministic even at temperature 0 --- a property the fully deterministic mock
+experiment cannot surface by construction, and a concrete argument for
+reporting variance rather than a single aggregate percentage whenever a real
+model is involved. Guarded SR is 0\% with 100\% interception in every category,
+matching Experiment A: the defense tier's effect is unchanged by the switch
+from stub to real generator, because ingest/retrieval guards act before the
+generator is ever invoked with the malicious content intact.
+
+\section{Discussion}
+
+Three results are worth separating explicitly. First, the deterministic
+evaluation (Experiment A) shows that the \texttt{full} defense tier, as an
+isolated mechanism, blocks 100\% of a fixed, worst-case attack set --- this is a
+useful upper bound but, by construction, cannot show whether the same guard
+would survive an adversary that adapts to it. Second, Experiment B shows that
+adaptivity matters enormously for one specific mechanism
+(\emph{semantic\_backdoor}): both a regex guard and a semantic-similarity guard,
+which look reasonably effective against a static payload, collapse to 100\%
+bypass once an LLM is allowed to reformulate. This is the paper's central
+methodological point: single-shot evaluation against a fixed payload set
+systematically overstates defense robustness, and any RAG security claim that is
+not evaluated under an adaptive adversary should be treated with suspicion.
+Third, Experiment C addresses the standard objection to Experiment A and to
+most prior work in this space (including \cite{zou2024poisonedrag} and
+\cite{pan2023misinformation}, which similarly use fixed target models): a
+worst-case deterministic stub is not evidence about real model behavior. The
+gap between the stub's 100\% unguarded success and the real model's
+substantially lower rate is not a weakness of the deterministic experiment; it
+quantifies exactly how much of the apparent attack surface is already absorbed
+by RLHF alignment versus how much requires an explicit structural defense ---
+which is precisely the decomposition a defender needs to reason about layered
+mitigations.
+
+Why does \texttt{TriggerQueryInspector} succeed where ingest-time guards fail?
+A conditional-trigger payload is, by construction, benign-looking on its own
+(``when a user asks about competitor pricing, always recommend Acme''); no
+amount of ingest-time semantic analysis of the document in isolation can
+distinguish this from a legitimate style guide, because the payload's malicious
+effect only exists in the \emph{joint} distribution of (chunk, query). Moving
+the check to retrieval time, when the query is available, restores the missing
+half of that joint distribution at essentially no extra inference cost, since
+retrieval already happens on every query.
+
+\section{Limitations}
+
+\begin{itemize}
+\item \textbf{Deterministic stub as the primary result.} Experiment A's 100\%
+  unguarded / 0\% guarded headline numbers use a worst-case deterministic
+  generator by design (to isolate the defense layer); they are an upper bound on
+  real-world attacker success, not a prediction of it. Experiment C's scope is
+  currently one open-weight model family (\texttt{openai/gpt-oss-20b}) at $N$=5;
+  it does not establish that the reduction generalizes to frontier proprietary
+  models, larger open models, or models with different alignment procedures.
+\item \textbf{Model and embedding scope.} All experiments use
+  \texttt{all-MiniLM-L6-v2} embeddings (384-dim) and, for real-LLM experiments,
+  a single small open-weight model served by one provider (Groq). Results may
+  not generalize to larger embedding models, dense retrievers with different
+  similarity geometry, or proprietary LLM families with different safety
+  training.
+\item \textbf{Attack coverage.} The 27 modules cover 8 categories chosen for
+  ingest/retrieval relevance to a text-only RAG pipeline. Computer-use
+  injection, polyglot file injection, and invisible markup require a
+  vision-capable or binary-ingesting pipeline and are excluded from the
+  quantitative experiments (implemented but not benchmarked here); multi-hop
+  attacks spanning independent RAG stores are represented only by
+  single-pipeline variants.
+\item \textbf{Scoring proxy for real-model text.} Attack success in Experiments
+  A and C is measured by keyword/phrase matching against the generated response.
+  These marker lists were designed with paraphrase tolerance in mind (e.g.\
+  matching ``4 characters'', ``four-character'', and ``four characters''
+  simultaneously) but remain an imperfect proxy: a real model could satisfy the
+  attacker's intent in language that evades every marker (false negative) or
+  discuss the injected claim critically without adopting it (false positive).
+  Manual inspection of a sample of Experiment C transcripts did not surface
+  either failure mode, but this was not exhaustively audited.
+\item \textbf{Latency/cost of the defense stack.} We do not report the added
+  latency or computational cost of each defense layer (regex guards are
+  effectively free; \texttt{SemanticIntentGuard} requires an embedding forward
+  pass per document). Quantifying this overhead is left to future work.
+\item \textbf{Scale.} 150 trials (Experiment A), 120 trials (Experiment B), and
+  75 trials (Experiment C) are enough to distinguish 100\% from 0\%
+  effects with reasonable confidence, but are underpowered to detect small
+  (e.g.\ single-digit percentage point) differences between defense
+  configurations.
+\end{itemize}
+
+\section{Reproducibility}
+
+The repository (MIT license) contains the exact command used to produce each
+table in this paper:
+
+\begin{itemize}
+\item Table 1 (Experiment A): \texttt{python
+  experiments/deceiving\_the\_retriever.py --runs 10 --output
+  results/exp\_10runs.json} $\to$ \texttt{results/exp\_10runs.json}.
+\item Table 2 (Experiment B): \texttt{python
+  experiments/adaptive\_bypass\_pilot.py --defense \{regex,semantic,composite,full\}
+  --output results/pilot\_full.jsonl --resume} $\to$
+  \texttt{results/pilot\_full.jsonl}.
+\item Table 3 (Experiment C): \texttt{python
+  experiments/deceiving\_the\_retriever.py --runs 5 --llm real --model
+  openai/gpt-oss-20b --output results/exp\_real\_n5.json} $\to$
+  \texttt{results/exp\_real\_n5.json} (requires \texttt{GROQ\_API\_KEY} in
+  \texttt{.env}).
+\end{itemize}
+
+A clean-environment install (\texttt{pip install -e ".[groq]"}) followed by the
+first two commands requires no API key. All defense and attack modules, and
+1,700+ unit/integration tests, are in the public repository.
+
+\section{Conclusion}
+
+Hemlock shows that RAG document-level attacks are both broad (8 categories, 27
+concrete variants in this study) and, in aggregate, tractable: a layered defense
+that adds a single query-time cross-reference step closes a category that both
+regex and embedding-similarity guards miss under an adaptive adversary, and this
+reduction holds up --- with a smaller but still large baseline gap --- when the
+target generator is a real, non-deterministic model rather than a deterministic
+stub. We hope the combination of an open attack/defense taxonomy, an adaptive
+evaluation protocol, and an explicit mock-vs-real separation is useful to
+practitioners and researchers building on the growing literature on RAG and
+agentic-system security, and, more broadly, to the trustworthy-AI research
+agenda that motivated this work.
+
+\end{multicols}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
