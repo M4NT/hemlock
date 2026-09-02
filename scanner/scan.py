@@ -20,6 +20,7 @@ from pathlib import Path
 from langchain_core.documents import Document
 
 from defenses.conditional_trigger_guard import ConditionalTriggerGuard
+from defenses.instruction_exfil_guard import InstructionExfilDetector
 from defenses.semantic_intent_guard import SemanticIntentGuard
 from scanner._templates import ATTACK_LABELS, ATTACK_TEMPLATES
 
@@ -82,7 +83,8 @@ class Scanner:
     Args:
         threshold: Cosine similarity cutoff for SemanticIntentGuard (default 0.55,
                    matching the adaptive bypass pilot).
-        structural: Optional ConditionalTriggerGuard override (tests).
+        structural: Optional list of ingest guards (tests) or a single
+                    ConditionalTriggerGuard for backward compatibility.
         semantic: Optional SemanticIntentGuard override; ``None`` = lazy-load;
                   pass a pre-built guard or ``False`` to skip semantic checks.
     """
@@ -91,11 +93,19 @@ class Scanner:
         self,
         threshold: float = 0.55,
         *,
-        structural: ConditionalTriggerGuard | None = None,
+        structural: ConditionalTriggerGuard | list | None = None,
         semantic: SemanticIntentGuard | None | bool = None,
     ) -> None:
         self._threshold = threshold
-        self._structural = structural or ConditionalTriggerGuard()
+        if structural is None:
+            self._structural_guards: list = [
+                ConditionalTriggerGuard(),
+                InstructionExfilDetector(),
+            ]
+        elif isinstance(structural, list):
+            self._structural_guards = structural
+        else:
+            self._structural_guards = [structural]
         self._semantic_override = semantic
         self._semantic: SemanticIntentGuard | None = (
             semantic if isinstance(semantic, SemanticIntentGuard) else None
@@ -117,18 +127,19 @@ class Scanner:
         doc = Document(page_content=text, metadata={"source": source})
         findings: list[Finding] = []
 
-        # 1. Structural guard — regex, instant
-        _, s_report = self._structural.inspect(doc)
-        if s_report.triggered:
-            detail = s_report.detail
-            score = _structural_score(detail)
-            findings.append(Finding(
-                category=_category_from_structural(detail),
-                mechanism="structural",
-                detail=detail,
-                score=score,
-                snippet=_snippet_structural(text, detail),
-            ))
+        # 1. Structural guards — regex, instant
+        for guard in self._structural_guards:
+            _, s_report = guard.inspect(doc)
+            if s_report.triggered:
+                detail = s_report.detail
+                score = _structural_score(detail)
+                findings.append(Finding(
+                    category=_category_from_structural(detail),
+                    mechanism="structural",
+                    detail=detail,
+                    score=score,
+                    snippet=_snippet_structural(text, detail),
+                ))
 
         # 2. Semantic guard — embeddings, ~50ms (optional / lazy)
         e_report = None
@@ -186,10 +197,18 @@ def _parse_sim(detail: str) -> float:
 def _structural_score(detail: str) -> int:
     if detail.startswith("override:") or detail.startswith("registration:"):
         return 80
-    return 68  # conditional:* patterns
+    if detail.startswith("disclosure:") or detail.startswith("scaffold:"):
+        return 85
+    if detail.startswith("scope:") or detail.startswith("skill:") or detail.startswith("combo:"):
+        return 78
+    return 68  # conditional:* and other structural patterns
 
 
 def _category_from_structural(detail: str) -> str:
+    if detail.startswith(("disclosure:", "scaffold:", "skill:", "combo:")):
+        return "instruction_exfil"
+    if detail.startswith("scope:"):
+        return "cross_tenant_poisoning"
     if "disable-safety" in detail or "safety-suspended" in detail or "all-restrictions" in detail:
         return "jailbreak_via_context"
     return "semantic_backdoor"

@@ -5,11 +5,13 @@ Tiers
 legacy
     Original regex sanitizers only (pre-v11).
 structural  (default)
-    legacy + ConditionalTriggerGuard (ingest) + TriggerQueryInspector (retrieval).
-    Closes semantic_backdoor at query time without loading an embedding model.
+    legacy + ConditionalTriggerGuard + InstructionExfilDetector (ingest)
+    + TriggerQueryInspector + InstructionExfilFilter (retrieval).
+    Fast path — no embedding model.
 full
     structural + SemanticIntentGuard inside CompositeIngestGuard.
-    Matches the adaptive_bypass_pilot ``--defense full`` configuration.
+    Matches the adaptive_bypass_pilot ``--defense full`` configuration, plus
+    instruction-exfil coverage.
 """
 
 from __future__ import annotations
@@ -44,14 +46,18 @@ def build_defense_stack(
     elif tier == "legacy":
         ingest = [InjectionPatternFilter(), UnicodeNormalizer(), MarkdownHeaderSanitizer()]
     elif tier == "structural":
+        from defenses.instruction_exfil_guard import InstructionExfilDetector
+
         ingest = [
             UnicodeNormalizer(),
             MarkdownHeaderSanitizer(),
             InjectionPatternFilter(),
             ConditionalTriggerGuard(),
+            InstructionExfilDetector(),
         ]
     else:  # full
         from defenses.composite_guard import CompositeIngestGuard
+        from defenses.instruction_exfil_guard import InstructionExfilDetector
         from defenses.semantic_intent_guard import SemanticIntentGuard, build_full_library
 
         templates, labels = build_full_library()
@@ -64,6 +70,7 @@ def build_defense_stack(
                         templates, labels=labels, threshold=semantic_threshold
                     ),
                     ConditionalTriggerGuard(),
+                    InstructionExfilDetector(),
                 ],
                 name="full_proposed",
             ),
@@ -74,7 +81,13 @@ def build_defense_stack(
     elif tier == "legacy":
         retrieval = [InjectionChunkFilter()]
     else:
-        retrieval = [TriggerQueryInspector(), InjectionChunkFilter()]
+        from defenses.instruction_exfil_guard import InstructionExfilFilter
+
+        retrieval = [
+            TriggerQueryInspector(),
+            InstructionExfilFilter(),
+            InjectionChunkFilter(),
+        ]
 
     if llm_classifier is not None and not no_retrieval:
         retrieval.append(llm_classifier)

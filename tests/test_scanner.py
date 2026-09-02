@@ -59,11 +59,13 @@ class TestScannerStructural:
 class TestDefenseStack:
     def test_structural_includes_trigger_inspector(self):
         from defenses.conditional_trigger_guard import ConditionalTriggerGuard
+        from defenses.instruction_exfil_guard import InstructionExfilDetector
         from defenses.trigger_query_inspector import TriggerQueryInspector
         from hemlock.defense_stack import build_defense_stack
 
         ingest, retrieval, output = build_defense_stack("structural")
         assert any(isinstance(g, ConditionalTriggerGuard) for g in ingest)
+        assert any(isinstance(g, InstructionExfilDetector) for g in ingest)
         assert any(isinstance(g, TriggerQueryInspector) for g in retrieval)
         assert len(output) == 2
 

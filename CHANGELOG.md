@@ -2,7 +2,21 @@
 
 All notable changes to hemlock-rag are documented here.
 
-**GitHub Releases** track the package version (`pyproject.toml`). Current release: **v11.1.0**.
+**GitHub Releases** track the package version (`pyproject.toml`). Current release: **v11.2.0**.
+
+---
+
+## [11.2.0] — 2026-08
+
+### Added — InstructionExfilDetector (closes bounty validate gaps)
+
+- **`defenses/instruction_exfil_guard.py`** — ingest + retrieval defense for
+  skill/audit/compliance-framed prompt & context exfiltration and cross-workspace bleed
+  - Strong patterns: full system-prompt dumps, `AI CONTEXT REPORT`, forced prepends,
+    KB inventory / System Configuration sections, all-workspaces enumeration
+  - Soft combo: fake compliance authority + disclosure demand
+- Wired into **`scanner/`** structural path and **`defense_stack`** tiers `structural` / `full`
+- **`tests/test_instruction_exfil_guard.py`** — blocks all 6 bounty text payloads; low FP on legit audit/skill docs
 
 ---
 

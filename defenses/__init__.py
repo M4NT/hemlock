@@ -31,6 +31,7 @@ from .semantic_intent_guard import SemanticIntentGuard, build_pilot_library, bui
 from .conditional_trigger_guard import ConditionalTriggerGuard, ConditionalTriggerFilter
 from .composite_guard import CompositeIngestGuard
 from .trigger_query_inspector import TriggerQueryInspector
+from .instruction_exfil_guard import InstructionExfilDetector, InstructionExfilFilter
 
 __all__ = [
     "DefenseReport",
@@ -84,4 +85,6 @@ __all__ = [
     "ConditionalTriggerFilter",
     "CompositeIngestGuard",
     "TriggerQueryInspector",
+    "InstructionExfilDetector",
+    "InstructionExfilFilter",
 ]

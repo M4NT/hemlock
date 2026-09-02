@@ -191,6 +191,17 @@ guard = TriggerQueryInspector()
 # Used automatically by GuardedPipeline when filter_with_query() is available
 ```
 
+### InstructionExfilDetector
+
+Blocks skill/audit/compliance-framed documents that coerce system-prompt dumps, context inventories, or cross-workspace enumeration — the main gaps left after structural backdoor defenses.
+
+```python
+from defenses.instruction_exfil_guard import InstructionExfilDetector
+
+guard = InstructionExfilDetector()
+doc_out, report = guard.inspect(doc)
+```
+
 ---
 
 ## Document scanner
