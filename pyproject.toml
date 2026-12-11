@@ -57,6 +57,7 @@ dev = [
 
 [project.scripts]
 hemlock = "hemlock.cli:app"
+hemlock-scan = "scanner.cli:main"
 
 [project.urls]
 Homepage   = "https://github.com/M4NT/hemlock"
@@ -66,14 +67,15 @@ Issues     = "https://github.com/M4NT/hemlock/issues"
 # â”€â”€ Hatchling build config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 [tool.hatch.build.targets.wheel]
-# attacks/ and defenses/ are top-level packages alongside hemlock/
-packages = ["hemlock", "attacks", "defenses"]
+# attacks/, defenses/, and scanner/ are top-level packages alongside hemlock/
+packages = ["hemlock", "attacks", "defenses", "scanner"]
 
 [tool.hatch.build.targets.sdist]
 include = [
     "hemlock/",
     "attacks/",
     "defenses/",
+    "scanner/",
     "tests/",
     "README.md",
     "LICENSE",
